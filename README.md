@@ -1,155 +1,242 @@
-# VirEnvDetector
+<div align="center">
+<h1>VirEnvDetector</h1>
+<p>普通应用视角的环境虚拟化验证器：读取标准 Android API，比对受控测试数据，产出 PASS / FAIL / NOT_ENABLED 报告。</p>
+<img src="https://img.shields.io/badge/type-test%20app-4B5563" alt="type"><img src="https://img.shields.io/badge/Android-10%2B-3DDC84" alt="Android"><img src="https://img.shields.io/badge/minSdk-26-blue" alt="minSdk"><img src="https://img.shields.io/badge/Kotlin%20%2B%20OkHttp-4.12.0-48B983" alt="Kotlin"><img src="https://img.shields.io/badge/license-GPL--3.0-blue" alt="License">
+</div>
 
-VirEnvDetector 是一个独立的 Android 测试校验工具，用于从应用侧读取标准 Android API 数据，并验证受控测试数据是否按预期生效。项目面向 Android 开发调试、自动化回归和系统兼容性验证，不针对任何特定应用或在线服务提供适配。
+<p align="center">
+🇨🇳 <a href="./README.md">简体中文</a> | 🇺🇸 <a href="./README.en.md">English</a>
+</p>
 
-## 能力概览
+## 目录
 
-- 持续读取位置、轨迹、GNSS、蜂窝网络、Wi-Fi、Bluetooth/BLE、传感器和订阅信息；
-- 可选远程 Collector 测试按服务端 v1 标准上传 Bluetooth、WiFi、Cell、GPS、GNSS、Sensor、Environment、Other 八类数据，并验证 ACK/序列号；
-- 展示原始读取摘要、最近更新时间和当前校验状态；
-- 将实读结果与测试配置或远程采集快照进行逐项比对；
-- 支持单次校验、持续刷新、配置切换后的同步等待和结果清理；
-- 支持通过受保护的本地接口加载示例测试配置、读取状态和提交测试报告；
-- 支持受控远程数据源的连接状态、数据新鲜度、序号与 ACK 结果观察；
-- 可导出或保存最近测试结果，便于脚本、CI 和兼容性回归使用。
+- [简介](#简介)
+- [特性](#特性)
+- [环境要求](#环境要求)
+- [安装](#安装)
+- [快速开始](#快速开始)
+- [使用说明](#使用说明)
+- [工作原理](#工作原理)
+- [API 参考](#api-参考)
+- [配置](#配置)
+- [项目结构](#项目结构)
+- [常见问题](#常见问题)
+- [贡献](#贡献)
+- [许可证](#许可证)
 
-校验状态包括：
+## 简介
 
-| 状态 | 含义 |
-| --- | --- |
-| `PASS` | 实读数据满足当前测试配置的校验条件 |
-| `FAIL` | 已启用的测试项与实读结果不一致 |
-| `SYNCING` | 配置刚发生变化，正在等待数据链路同步 |
-| `NOT_ENABLED` | 当前测试项未启用，无法进行配置一致性校验 |
-| `UNKNOWN` | 数据暂不可读、为空或系统未提供对应能力 |
+VirEnvDetector 是一个**独立 Android 应用**（不是 Xposed 模块），以「普通第三方应用」的视角读取系统 API，验证受控测试数据是否按预期生效。它面向 Android 开发调试、自动化回归与系统兼容性验证。
 
-## 校验范围
+它的工作方式有两层：
 
-| 测试项 | Android 数据来源 | 常见校验内容 |
-| --- | --- | --- |
-| Location | `LocationManager` | 坐标、提供方、更新时间、轨迹点 |
-| GNSS | `GnssStatus.Callback`、NMEA 回调 | 卫星数量、使用状态、星座、信号摘要和回调时序 |
-| Cell | `TelephonyManager.getAllCellInfo()` | 网络制式及公开的小区标识字段 |
-| Wi-Fi | `WifiManager.getScanResults()` | 网络标识、信号强度、频率和扫描更新时间 |
-| Bluetooth/BLE | 扫描回调与 `ScanRecord` | 设备标识、广播摘要、信号强度、服务数据和时间戳 |
-| Sensor | `SensorManager` | 传感器类型、事件序列、步频或累计值 |
-| Subscription | `TelephonyManager` | 订阅状态、网络配置和可公开读取的摘要字段 |
+1. **本进程实读** —— 直接调用 `LocationManager`、`TelephonyManager`、`WifiManager`、BLE 扫描、`SensorManager` 等标准 API，记录原始数据摘要。
+2. **期望值比对** —— 通过本地受保护接口向同族模块的 ApiServer 拉取虚拟期望配置（`127.0.0.1:18790`，`X-ZVE-Token` 鉴权），与实读结果逐项比较，生成 `PASS` / `FAIL` / `SYNCING` / `NOT_ENABLED` / `UNKNOWN`。
 
-校验结果只说明 Android API 数据面是否符合测试配置，不代表真实硬件、射频链路或网络侧状态。
+> [!WARNING]
+> 本应用是**测试工具**，不是面向终端用户的功能应用。它必须与同族的虚拟环境模块配合，并加入模块作用域后才会读到虚拟化数据；对未配置模块的设备，多数测试项会显示 `UNKNOWN`。
 
-## 架构
+## 特性
 
-```text
-┌──────────────────────────────┐
-│ VirEnvDetector                │
-│ UI、监听器、数据摘要与判定     │
-└──────────────┬───────────────┘
-               │ 本地受保护测试接口
-┌──────────────▼───────────────┐
-│ 测试数据控制端                 │
-│ 配置、状态、快照、报告与远程桥接 │
-└──────────────┬───────────────┘
-               │ Android 标准 API
-┌──────────────▼───────────────┐
-│ 受测 Android 测试环境           │
-│ Location / Telephony / GNSS   │
-│ Wi-Fi / Bluetooth / Sensor    │
-└──────────────────────────────┘
-```
-
-检测器在后台线程执行网络和扫描操作，在主线程更新界面。页面打开期间持续刷新数据；Activity 销毁时注销监听器并释放资源。配置变更后会进入有限时长的同步状态，避免把瞬时不一致直接判定为失败。
+| 能力 | 说明 |
+|---|---|
+| 多源持续读取 | 位置、轨迹、GNSS、蜂窝、Wi-Fi、Bluetooth/BLE、传感器、订阅信息 |
+| 状态判定 | `PASS` / `FAIL` / `SYNCING` / `NOT_ENABLED` / `UNKNOWN` 五态 |
+| 单次与持续校验 | 单次校验、持续刷新、配置切换后的同步等待、结果清理 |
+| 远程 Collector（可选） | 按服务端 v1 标准上传 Bluetooth / WiFi / Cell / GPS / GNSS / Sensor / Environment / Other 八类数据，校验 ACK 与序列号 |
+| 报告导出 | 保存最近测试结果，供脚本 / CI / 回归使用 |
+| 模块联动 | 拉取 `/api/env/status`、`/api/location/status`、`/api/remote/status`、`/api/module/status`、`/api/recording/status` 等状态 |
+| 观测与录制 | 调用模块的 `/api/debug/observe/*` 与 `/api/recording/status` 观察 Hook 层结果 |
+| 随机模拟 | 调用 `/api/debug/random-env` 触发随机测试数据 |
 
 ## 环境要求
 
-- Android 10 或更高版本；
-- 用于测试的设备、系统镜像和测试数据均应由使用者控制或获得授权；
-- 如需读取对应数据，系统必须授予定位、附近设备、Wi-Fi 和电话等运行时权限；
-- 如需验证系统级测试数据，需要同时运行匹配的测试控制端，并按设备要求完成系统测试环境配置。
+| 项 | 值 |
+|---|---|
+| `minSdk` | 26 |
+| `targetSdk` | 36 |
+| `compileSdk` | 36 |
+| Build Tools | 36.1.0 |
+| JVM Target | 21 |
+| 依赖 | `com.squareup.okhttp3:okhttp:4.12.0` |
+| 版本 | `VERSION_CODE=49` → `1.4.9` |
+| 运行系统 | Android 10 及以上（README 基线） |
 
-## 构建、安装与运行
+**权限**（`AndroidManifest.xml` 实际声明）：
+
+| 权限 | 用途 |
+|---|---|
+| `INTERNET` / `ACCESS_NETWORK_STATE` | 本地 API 与可选远程 Collector |
+| `ACCESS_FINE_LOCATION` / `ACCESS_COARSE_LOCATION` | 位置与 GNSS |
+| `ACCESS_WIFI_STATE` / `CHANGE_WIFI_STATE` / `NEARBY_WIFI_DEVICES` | Wi-Fi 扫描 |
+| `READ_PHONE_STATE` | 蜂窝与订阅 |
+| `ACTIVITY_RECOGNITION` | 传感器/步频 |
+| `BLUETOOTH` / `BLUETOOTH_ADMIN`（≤ API 30） | 旧版蓝牙 |
+| `BLUETOOTH_SCAN` / `BLUETOOTH_CONNECT` | API 31+ 蓝牙扫描与连接 |
+
+## 安装
+
+<details>
+<summary>展开：安装与首次运行</summary>
+
+1. 构建 Debug APK 或使用已有产物。
+2. 安装：
 
 ```bash
-cd VirEnvDetector
-./gradlew assembleDebug --no-daemon
-
 adb install -r app/build/outputs/apk/debug/app-debug.apk
 adb shell am start -n io.github.fairyxh.VirEnvDetector/.MainActivity
 ```
 
-Windows PowerShell 可使用：
+3. 首次启动按系统提示授予权限。
+4. 若需要验证虚拟化数据：把本应用加入同族模块的 `scope.list`，重启应用。
+5. 若需要模块自动化接口：先启动模块的 ApiServer（默认 `127.0.0.1:18790`），再在检测器中配置 Token。
+
+</details>
+
+## 快速开始
 
 ```powershell
-.\\gradlew.bat assembleDebug --console=plain --no-daemon > build.log 2>&1
+.\gradlew.bat assembleDebug --console=plain --no-daemon > build.log 2>&1
 Get-Content build.log -Tail 80
+
+adb install -r app/build/outputs/apk/debug/app-debug.apk
 ```
 
-首次启动后按 Android 系统提示授予必要权限。安装或更新系统级测试组件后，是否需要重启取决于目标设备的测试环境配置；应以测试环境状态和日志为准。
+## 使用说明
 
-## 推荐测试流程
+### 推荐测试流程
 
 1. 安装 APK，授予本次测试所需权限；
-2. 启动测试控制端，创建或导入一个可重复的测试配置；
-3. 在检测器中确认各项监听器已注册并等待数据刷新；
+2. 启动测试控制端（同族模块），创建或导入可重复的测试配置；
+3. 在检测器中确认监听器已注册并等待数据刷新；
 4. 点击开始校验，记录各测试项状态、实读摘要和更新时间；
-5. 对配置切换、设备重连、进程重启和权限变化分别执行回归用例；
-6. 将结果与日志、测试配置版本和设备系统版本一起归档；
-7. 测试完成后关闭测试数据并确认 Android API 恢复到预期的默认状态。
+5. 对配置切换、设备重连、进程重启、权限变化分别做回归；
+6. 将结果与日志、配置版本、系统版本一起归档；
+7. 测试完成后关闭测试数据，确认 API 恢复默认状态。
 
-自动化测试可调用测试控制端提供的本地 API，先加载固定测试配置，再启动检测器并读取报告结果。报告中的 `PASS` 只应作为一条断言，仍需结合权限、进程状态、系统日志和数据更新时间判断失败原因。
+### 状态语义
 
-## 本地接口
+| 状态 | 含义 |
+|---|---|
+| `PASS` | 实读数据满足当前测试配置的校验条件 |
+| `FAIL` | 已启用测试项与实读结果不一致 |
+| `SYNCING` | 配置刚变更，正在等待数据链路同步 |
+| `NOT_ENABLED` | 当前测试项未启用 |
+| `UNKNOWN` | 数据不可读、为空或系统未提供该能力 |
 
-检测器通过受保护的本地 HTTP 接口读取测试状态和提交报告。默认地址为 `127.0.0.1:18790`，请求需要配置约定的认证头；认证值应通过本地测试环境安全注入，不要将真实值写入公开文档、Issue 或日志。
+> `PASS` 只说明 Android API 数据面符合配置，**不代表**真实硬件、射频链路或网络侧状态。
 
-常用接口类别如下：
+### 服务端测试（可选）
+
+远程测试上传随机 Bluetooth / WiFi / Cell 数据，等待服务端 ACK，再与模块实际返回值做条目存在性比对。服务端 ACK 的 `PASS` 只证明 RemoteEnvServer 接收并保存了数据；模块对比的 `PASS` 才说明模块返回中包含对应条目。两者不互相覆盖。
+
+## 工作原理
+
+### 数据流（实验性示意图）
+
+```mermaid
+graph TD
+    A[VirEnvDetector<br/>普通应用进程] -->|标准 Android API| B[Location / Telephony / GNSS / WiFi / BLE / Sensor]
+    A -->|HTTP 127.0.0.1:18790<br/>X-ZVE-Token| C[同族模块 ApiServer]
+    C --> D[虚拟期望配置]
+    C --> E[模块 Hook 状态]
+    A -->|WebSocket 可选| F[RemoteEnvServer]
+    G[模块 FrameworkEnvHookAdapter] -->|注入本进程| A
+```
+
+### 注入与作用域
+
+- 本应用**自身不是 Xposed 模块**，不包含 libxposed 依赖与 `META-INF/xposed` 元数据。
+- 它依赖同族模块的 `FrameworkEnvHookAdapter`：只有把 `io.github.fairyxh.VirEnvDetector` 加入模块 `scope.list`，模块才会向本进程注入虚拟位置 / 基站 / BLE / WiFi / 传感器 / GNSS 数据。
+- 传感器注入必须走这条路径，因为模块无法 Hook 自己。
+
+### 线程与生命周期
+
+- 网络与扫描在后台线程执行，界面在主线程更新；
+- 页面打开期间持续刷新（`REFRESH_MS = 1000`）；
+- `Activity` 销毁时注销监听器并释放资源；
+- 配置变更后进入有限时长的 `SYNCING`，避免把瞬时不一致判为失败。
+
+### 鉴权
+
+调用模块 ApiServer 时使用 `X-ZVE-Token` 请求头；Token 由测试环境安全注入，不应写入公开文档、Issue 或日志。
+
+## API 参考
+
+本应用是**客户端**，不对外提供服务。它消费同族模块 ApiServer 的以下端点：
 
 | 方法 | 路径 | 用途 |
-| --- | --- | --- |
-| `GET` | `/api/status`、`/api/env/status` | 服务和测试项状态 |
-| `GET` | `/api/location/status`、`/api/route/status` | 位置或轨迹测试状态 |
-| `GET` | `/api/remote/status` | 远程测试会话和数据快照状态 |
-| `POST` | `/api/debug/load-sample-profile` | 加载可重复的示例测试配置 |
-| `POST` | `/api/test/report` | 提交或查询测试结果 |
+|---|---|---|
+| GET | `/api/status`、`/api/env/status` | 服务与测试项状态 |
+| GET | `/api/location/status`、`/api/route/status` | 位置 / 轨迹状态 |
+| GET | `/api/remote/status` | 远程会话与数据快照 |
+| GET | `/api/module/status` | 模块状态 |
+| GET | `/api/recording/status` | 录制/回放状态 |
+| GET | `/api/debug/observe/snapshot` | Hook 层观测快照 |
+| POST | `/api/debug/load-sample-profile` | 加载示例测试配置 |
+| POST | `/api/debug/random-env` | 触发随机测试数据 |
+| POST | `/api/debug/observe/start`、`/api/debug/observe/end` | 开始/结束观测 |
+| POST | `/api/test/report` | 提交或查询测试结果 |
+| GET | `/api/report/export` | 导出报告 |
 
-接口名称以当前测试控制端实现为准。未授权请求应视为失败，并在测试报告中记录为接口或配置问题，而不是数据校验失败。
+> 端点以同族模块的实现为准。本仓库不包含该 ApiServer 的源码。
 
-## 故障排查
+## 配置
 
-- **数据为空或显示 `UNKNOWN`**：检查运行时权限、系统能力、监听器注册状态和最近更新时间；
-- **配置切换后短暂 `SYNCING`**：等待同步窗口结束，再重新执行一次校验；
-- **持续 `FAIL`**：核对测试配置版本、测试项开关、设备系统版本和测试进程状态，并保存日志；
-- **远程数据不更新**：检查 WebSocket 连接、设备在线状态、数据时间戳、序号和服务端 ACK；
-- **报告提交失败**：检查本地服务是否运行、认证配置是否一致，以及是否误用了代理或错误端口；
-- **升级后行为变化**：清理旧测试配置，重新执行最小示例配置和单项 API 读取，再扩大到完整回归。
+| 存储 | 键 | 说明 |
+|---|---|---|
+| SharedPreferences `vir_env_detector` | `was_running` | 进程被杀后重开是否自动恢复检测 |
+| 同上 | `remote_url` / `remote_token` / `remote_device` | 远程 Collector 配置 |
+| 同上 | `remote_result` / `remote_state` | 最近远程测试结果与状态 |
 
-## 目录结构
+> [!WARNING]
+> `remote_token` 属于凭据。导出日志或提交 Issue 前请先移除。
+
+## 项目结构
 
 ```text
 VirEnvDetector/
 ├── app/src/main/
 │   ├── AndroidManifest.xml
-│   ├── java/.../VirEnvDetector/MainActivity.kt
-│   ├── assets/                 # 测试环境资源，不应提交真实凭据
-│   └── res/
-├── build.gradle.kts
-├── settings.gradle.kts
-└── gradle.properties
+│   ├── java/io/github/fairyxh/VirEnvDetector/MainActivity.kt   # 单 Activity，约 2800 行
+│   ├── assets/                                                # 测试环境资源（勿提交真实凭据）
+│   └── res/                                                   # 图标与主题
+├── docs/
+│   ├── remote-simulated-data-format.md
+│   └── remote-test-extension.md
+├── buildSrc/src/main/kotlin/GitVersion.kt
+├── gradle/ , gradlew , gradlew.bat
+└── version.properties                                         # VERSION_CODE=49
 ```
 
-项目采用独立 Gradle 工程，便于单独构建、安装和在黑盒应用侧执行兼容性验证。
+## 常见问题
 
-## 兼容性说明
+**Q：数据为空或一直 `UNKNOWN`。**
+检查运行时权限、系统能力、监听器注册状态与最近更新时间。未加入同族模块作用域时，读到的是真实系统数据，虚拟配置自然对不上。
 
-- 以 Android 10+ 为基础目标；
-- 不同 Android 版本和设备厂商可能改变权限、扫描结果、电话信息可见性、GNSS 回调时序和传感器事件频率；
-- 设备适配应按“API 签名、运行时权限、回调时序、数据字段、异常路径”逐项验证；
-- 未验证的系统版本不应标记为已支持；建议在 README、测试报告和 CI 产物中记录 API 级别、系统版本、设备类型与验证日期；
-- 缺少能力或测试适配失败时，应将结果标记为 `UNKNOWN` 或 `NOT_ENABLED`，避免把平台限制误报为应用缺陷。
+**Q：配置切换后短暂 `SYNCING`。**
+正常。等同步窗口结束后重新校验一次。
 
-## 公开发布说明
+**Q：持续 `FAIL`。**
+核对配置版本、测试项开关、系统版本与测试进程状态，并保存日志。注意 `FAIL` 也可能是测试配置未生效，而非应用缺陷。
 
-本项目仅用于软件开发、调试、自动化测试和兼容性验证。公开材料不包含具体第三方应用、第三方服务适配、内部系统分析记录或真实认证信息。使用者应确保测试设备、测试对象和数据处理均处于合法授权范围内。
+**Q：远程数据不更新。**
+检查 WebSocket 连接、设备在线状态、数据时间戳、序列号与服务端 ACK。
+
+**Q：报告提交失败。**
+检查模块 ApiServer 是否运行、`X-ZVE-Token` 是否一致、是否误用代理或错误端口。
+
+**Q：升级后行为变化。**
+清理旧测试配置，先跑最小示例配置与单项 API 读取，再扩大回归范围。
+
+## 贡献
+
+- 新增测试项必须定义明确的 `PASS` / `FAIL` / `UNKNOWN` 判定条件；
+- 平台限制导致的不可读应标记为 `UNKNOWN` 或 `NOT_ENABLED`，不能误报为应用缺陷；
+- 提交前运行 `assembleDebug`，并确认未把 Token、设备标识写入仓库。
 
 ## 许可证
 
-见仓库根目录 `LICENSE`。
+GPL-3.0（见 `LICENSE`）。
+
+> 本项目仅用于软件开发、调试、自动化测试与兼容性验证。请确保测试设备、测试对象与数据处理均在合法授权范围内。
